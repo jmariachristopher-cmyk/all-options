@@ -77,11 +77,14 @@ def pick_expiry(contracts, expiry_type):
     return upcoming[0] if upcoming else monthly[-1]
 
 
+LOOKBACK_DAYS = 60  # was 10: illiquid stock strikes can go weeks without a trade
+
+
 def get_prev_close(sess, instrument_key, max_retries=5):
     """Previous completed session's close from the Historical Candle API.
     (The option-chain close_price field is unreliable intraday.)"""
     today = date.today()
-    from_date = (today - timedelta(days=10)).isoformat()
+    from_date = (today - timedelta(days=LOOKBACK_DAYS)).isoformat()
     to_date = today.isoformat()
     url = f"{BASE_V3}/historical-candle/{quote(instrument_key, safe='')}/days/1/{to_date}/{from_date}"
 
@@ -120,6 +123,18 @@ def fetch_option_data(sess, instrument_name, strikes_each_side):
     if not chain_data:
         raise RuntimeError(f"Empty option chain for {instrument_name} / {expiry}.")
     spot = chain_data[0]["underlying_spot_price"]
+
+    # Fallback prices from the option-chain snapshot, used only when the
+    # candle API has nothing for a contract (key -> close_price, else ltp).
+    chain_px = {}
+    for row in chain_data:
+        for side in ("call_options", "put_options"):
+            opt = row.get(side) or {}
+            md = opt.get("market_data") or {}
+            px = md.get("close_price") or md.get("ltp")
+            if opt.get("instrument_key") and px:
+                chain_px[opt["instrument_key"]] = px
+    fallback_used = []
     atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
 
     margin = 2  # Boundary Line needs neighbours 2 strikes beyond the display range
@@ -134,6 +149,12 @@ def fetch_option_data(sess, instrument_name, strikes_each_side):
         time.sleep(0.1)
         pe = get_prev_close(sess, pe_key)
         time.sleep(0.1)
+        if ce is None and ce_key in chain_px:
+            ce = chain_px[ce_key]
+            fallback_used.append((s, "CE"))
+        if pe is None and pe_key in chain_px:
+            pe = chain_px[pe_key]
+            fallback_used.append((s, "PE"))
         if ce is None or pe is None:
             return None
         return ce, pe
@@ -187,6 +208,7 @@ def fetch_option_data(sess, instrument_name, strikes_each_side):
         "requested_strikes_each_side": strikes_each_side,
         "effective_strikes_each_side": effective_each_side,
         "shrunk": effective_each_side < strikes_each_side,
+        "fallback_used": sorted(set(fallback_used)),
     }
 
 
@@ -513,10 +535,13 @@ def show_raw(chain):
 
 
 def shrink_warning(name, chain):
+    if chain.get("fallback_used"):
+        items = ", ".join(f"{k} {t}" for k, t in chain["fallback_used"])
+        st.info(f"{name}: no candle history for {items} - used option-chain snapshot price instead.")
     if chain["shrunk"]:
         st.warning(
             f"{name}: requested {chain['requested_strikes_each_side']} strikes each side, but only "
-            f"{chain['effective_strikes_each_side']} had real trade history - using "
+            f"{chain['effective_strikes_each_side']} had a usable price - using "
             f"{chain['effective_strikes_each_side']} per side."
         )
 
